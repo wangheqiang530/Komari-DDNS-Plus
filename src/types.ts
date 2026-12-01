@@ -2,6 +2,11 @@ export type AuthMode = "token" | "key";
 export type DnsRecordType = "A" | "AAAA";
 export type CreateMode = "v4" | "v6" | "dual";
 export type CompareMode = "local" | "cloudflare";
+/**
+ * 访问 Cloudflare API 的方式：
+ * system 跟随 Komari 宿主（含 HTTP_PROXY 等环境变量），direct 插件内直连，custom 走指定代理。
+ */
+export type ProxyMode = "system" | "direct" | "custom";
 export type StatusState =
   | "pending"
   | "running"
@@ -44,6 +49,8 @@ export interface Settings {
   compareMode: CompareMode;
   intervalMinutes: number;
   reconcileHours: number;
+  proxyMode: ProxyMode;
+  proxyUrl: string;
   updatedAt: string;
 }
 
@@ -57,6 +64,11 @@ export interface PublicSettings {
   compareMode: CompareMode;
   intervalMinutes: number;
   reconcileHours: number;
+  proxyMode: ProxyMode;
+  /** 已脱敏，密码显示为 ***。 */
+  proxyUrl: string;
+  /** 给界面展示的一句话描述，例如 "socks5 100.64.0.11:11080"。 */
+  proxySummary: string;
   updatedAt: string;
 }
 

@@ -285,7 +285,7 @@ const server = http.createServer(async (req, res) => {
         statuses,
         sync,
         csrf: "preview-csrf",
-        version: "0.0.5",
+        version: "0.0.6",
       });
       return;
     }

@@ -4,6 +4,7 @@ import { jsonResponse } from "@komari-monitor/plugin-sdk";
 import { expandBatch } from "./batch";
 import { SyncEngine } from "./ddns";
 import { createCloudflareClient } from "./cloudflare";
+import { createFetcher } from "./fetcher";
 import { groupRecords, recordsForGroup } from "./groups";
 import { Storage } from "./storage";
 import { CreateMode, DdnsRecord, NodeInfo } from "./types";
@@ -125,7 +126,7 @@ export function registerRoutes(deps: RouteDependencies): void {
       statuses: snapshot.statuses,
       sync: snapshot.job,
       csrf,
-      version: "0.0.5",
+      version: "0.0.6",
     });
   });
 
@@ -144,8 +145,17 @@ export function registerRoutes(deps: RouteDependencies): void {
     try {
       requireCsrf(req, csrf);
       const saved = storage.loadSettings();
-      const auth = resolveCredentials(bodyOf(req), saved);
-      const result = await createCloudflareClient(auth).test();
+      const body = bodyOf(req);
+      const auth = resolveCredentials(body, saved);
+      // 允许在保存前用表单里的代理配置试连，方便确认代理是否可用。
+      const overrides: Record<string, unknown> = {};
+      if (body && typeof body === "object") {
+        const raw = body as Record<string, unknown>;
+        if (raw.proxyMode !== undefined) overrides.proxyMode = raw.proxyMode;
+        if (raw.proxyUrl !== undefined) overrides.proxyUrl = raw.proxyUrl;
+      }
+      const candidate = normalizeSettings({ ...saved, ...overrides }, saved);
+      const result = await createCloudflareClient(auth, createFetcher(candidate)).test();
       setNoStore(res);
       jsonResponse(res, result);
     } catch (error) {

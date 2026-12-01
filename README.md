@@ -2,7 +2,7 @@
 
 Komari DDNS Plus 是一个面向 Komari 的 Cloudflare DDNS 插件。它读取 Komari 节点上报的 IPv4/IPv6 地址，批量维护 Cloudflare DNS 记录。
 
-当前版本：`0.0.5`
+当前版本：`0.0.6`
 
 ## 功能
 
@@ -39,7 +39,7 @@ Komari DDNS Plus 是一个面向 Komari 的 Cloudflare DDNS 插件。它读取 K
 
 ## 安装
 
-1. 在 GitHub Releases 下载 `ddns-plus-0.0.5.zip`。
+1. 在 GitHub Releases 下载 `ddns-plus-0.0.6.zip`。
 2. 在 Komari 后台的插件管理页面上传 ZIP。
 3. 启用插件并批准系统 RPC 和 HTTP 路由权限。
 4. 打开后台侧边栏的 **DDNS Plus** 页面。
@@ -109,7 +109,7 @@ npm run pack
 生成的安装包：
 
 ```text
-dist/ddns-plus-0.0.5.zip
+dist/ddns-plus-0.0.6.zip
 ```
 
 管理页本地预览地址：
@@ -159,6 +159,31 @@ npm run dev
 - 只有对账成功才更新对账时间；Cloudflare 故障时下一轮会继续重试。
 
 请求预算参考：22 个节点 × 2 个域名 = 44 条记录时，Cloudflare 面板对比约 5280 次请求/小时，本地缓存对比加 1 小时对账约 132 次/天。
+
+## 网络代理
+
+设置页的 **访问 Cloudflare 的方式** 决定插件如何连接 Cloudflare：
+
+- **跟随 Komari 环境变量（默认）**：复用 Komari 进程的 `HTTP_PROXY` / `HTTPS_PROXY`，与旧版本行为一致。
+- **插件内直连，忽略环境变量**：由插件自己建立连接，完全不受宿主代理影响。
+- **使用自定义代理**：使用“代理地址”中填写的代理。
+
+直连和自定义代理模式使用插件内置的 `net` + `tls` 客户端，因为 Komari 的 MoeJS `fetch` 没有按请求指定代理的参数。支持的代理写法：
+
+```text
+socks5h://100.64.0.11:11080
+http://user:pass@host:port
+https://user:pass@host:port
+socks5://user:pass@host:port
+```
+
+- `socks5h://` 由代理端解析域名，`socks5://` 由插件本地解析。
+- 需要认证时把用户名密码写进 URL：HTTP 代理使用 Basic 认证，SOCKS5 使用用户名/密码子协商。
+- 代理地址中的密码在面板回显为 `***`；该字段保持 `***` 原样保存时沿用已保存的密码。
+- “测试连接”使用表单里当前填写的代理配置，包括尚未保存的修改。
+- 代理不可用时同步会直接失败，不会自动回退到直连或系统代理。
+
+选择建议：先用“测试连接”比较三种模式的耗时。如果 Komari 所在网络可以直连 Cloudflare，**插件内直连**通常比经代理快一个数量级；只有直连被阻断时才需要自定义代理。代理链路在高频连续请求下更容易出现握手或读响应超时，遇到这种情况可以改用直连，或把同步间隔调大。
 
 ## License
 

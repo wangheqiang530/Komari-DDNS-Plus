@@ -442,10 +442,589 @@
   var import_plugin_sdk2 = __toESM(require_src());
 
   // src/ddns.ts
-  var net = __toESM(__require("node:net"));
+  var net2 = __toESM(__require("node:net"));
 
   // src/util.ts
   var import_node_crypto = __toESM(__require("node:crypto"));
+
+  // src/proxy.ts
+  var net = __toESM(__require("node:net"));
+  var tls = __toESM(__require("node:tls"));
+  var ProxyConfigError = class extends Error {
+    constructor(message) {
+      super(message);
+      this.name = "ProxyConfigError";
+    }
+  };
+  var PROTOCOLS = {
+    "http:": "http",
+    "https:": "https",
+    "socks5:": "socks5",
+    "socks5h:": "socks5"
+  };
+  var DEFAULT_PORTS = {
+    http: 8080,
+    https: 443,
+    socks5: 1080
+  };
+  var SOCKS5_ERRORS = {
+    1: "\u4EE3\u7406\u670D\u52A1\u5668\u5185\u90E8\u9519\u8BEF",
+    2: "\u4EE3\u7406\u89C4\u5219\u4E0D\u5141\u8BB8\u8BE5\u8FDE\u63A5",
+    3: "\u76EE\u6807\u7F51\u7EDC\u4E0D\u53EF\u8FBE",
+    4: "\u76EE\u6807\u4E3B\u673A\u4E0D\u53EF\u8FBE",
+    5: "\u76EE\u6807\u62D2\u7EDD\u8FDE\u63A5",
+    6: "TTL \u8FC7\u671F",
+    7: "\u4EE3\u7406\u4E0D\u652F\u6301\u8BE5\u547D\u4EE4",
+    8: "\u4EE3\u7406\u4E0D\u652F\u6301\u8BE5\u5730\u5740\u7C7B\u578B"
+  };
+  function parseProxyUrl(raw) {
+    const text = typeof raw === "string" ? raw.trim() : "";
+    if (!text) return null;
+    let url;
+    try {
+      url = new URL(text);
+    } catch {
+      throw new ProxyConfigError("\u4EE3\u7406\u5730\u5740\u683C\u5F0F\u4E0D\u6B63\u786E\uFF0C\u4F8B\u5982 socks5h://100.64.0.11:11080\u3002");
+    }
+    const kind = PROTOCOLS[url.protocol.toLowerCase()];
+    if (!kind) {
+      throw new ProxyConfigError("\u4EE3\u7406\u4EC5\u652F\u6301 http://\u3001https://\u3001socks5:// \u4E0E socks5h:// \u534F\u8BAE\u3002");
+    }
+    const host = url.hostname.replace(/^\[/, "").replace(/\]$/, "");
+    if (!host) throw new ProxyConfigError("\u4EE3\u7406\u5730\u5740\u7F3A\u5C11\u4E3B\u673A\u540D\u3002");
+    const port = url.port ? Number(url.port) : DEFAULT_PORTS[kind];
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new ProxyConfigError("\u4EE3\u7406\u7AEF\u53E3\u65E0\u6548\u3002");
+    }
+    let username = "";
+    let password = "";
+    try {
+      username = decodeURIComponent(url.username || "");
+      password = decodeURIComponent(url.password || "");
+    } catch {
+      throw new ProxyConfigError("\u4EE3\u7406\u5730\u5740\u4E2D\u7684\u7528\u6237\u540D\u6216\u5BC6\u7801\u65E0\u6CD5\u89E3\u6790\u3002");
+    }
+    return { kind, host, port, username, password };
+  }
+  function maskProxyUrl(raw) {
+    const text = typeof raw === "string" ? raw.trim() : "";
+    if (!text) return "";
+    try {
+      const url = new URL(text);
+      if (!url.password) return text;
+      url.password = "***";
+      return url.toString();
+    } catch {
+      return text;
+    }
+  }
+  function restoreMaskedProxyUrl(next, previous) {
+    if (!next) return "";
+    if (!next.includes(":***@")) return next;
+    const saved = typeof previous === "string" ? previous.trim() : "";
+    if (!saved) return next;
+    try {
+      const masked = new URL(maskProxyUrl(saved));
+      const candidate = new URL(next);
+      if (masked.host !== candidate.host) return next;
+      candidate.password = new URL(saved).password;
+      return candidate.toString();
+    } catch {
+      return next;
+    }
+  }
+  function describeProxy(endpoint) {
+    if (!endpoint) return "\u76F4\u8FDE";
+    const auth = endpoint.username ? "\uFF08\u5E26\u8BA4\u8BC1\uFF09" : "";
+    return `${endpoint.kind} ${endpoint.host}:${endpoint.port}${auth}`;
+  }
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  function toBytes(chunk) {
+    if (typeof chunk === "string") {
+      const out = new Uint8Array(chunk.length);
+      for (let index = 0; index < chunk.length; index++) out[index] = chunk.charCodeAt(index) & 255;
+      return out;
+    }
+    if (chunk && typeof chunk === "object" && typeof chunk.length === "number") {
+      const source = chunk;
+      const out = new Uint8Array(source.length);
+      for (let index = 0; index < source.length; index++) out[index] = source[index] & 255;
+      return out;
+    }
+    return new Uint8Array(0);
+  }
+  function concatBytes(parts) {
+    let total = 0;
+    for (const part of parts) total += part.length;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  }
+  function copyBytes(bytes2) {
+    const out = new Uint8Array(bytes2.length);
+    out.set(bytes2);
+    return out;
+  }
+  function bytes(...values) {
+    const out = new Uint8Array(values.length);
+    for (let index = 0; index < values.length; index++) out[index] = values[index] & 255;
+    return out;
+  }
+  function decodeUtf8(input) {
+    let text = "";
+    let index = 0;
+    while (index < input.length) {
+      const first = input[index];
+      if (first < 128) {
+        text += String.fromCharCode(first);
+        index += 1;
+      } else if (first < 224) {
+        text += String.fromCharCode((first & 31) << 6 | input[index + 1] & 63);
+        index += 2;
+      } else if (first < 240) {
+        text += String.fromCharCode(
+          (first & 15) << 12 | (input[index + 1] & 63) << 6 | input[index + 2] & 63
+        );
+        index += 3;
+      } else {
+        const codePoint = (first & 7) << 18 | (input[index + 1] & 63) << 12 | (input[index + 2] & 63) << 6 | input[index + 3] & 63;
+        const adjusted = codePoint - 65536;
+        text += String.fromCharCode(55296 + (adjusted >> 10), 56320 + (adjusted & 1023));
+        index += 4;
+      }
+    }
+    return text;
+  }
+  function decodeLatin1(input) {
+    let text = "";
+    for (let index = 0; index < input.length; index++) text += String.fromCharCode(input[index]);
+    return text;
+  }
+  function encodeUtf8(text) {
+    const out = [];
+    for (let index = 0; index < text.length; index++) {
+      let code = text.charCodeAt(index);
+      if (code >= 55296 && code <= 56319 && index + 1 < text.length) {
+        const next = text.charCodeAt(index + 1);
+        if (next >= 56320 && next <= 57343) {
+          code = 65536 + (code - 55296 << 10) + (next - 56320);
+          index += 1;
+        }
+      }
+      if (code < 128) {
+        out.push(code);
+      } else if (code < 2048) {
+        out.push(192 | code >> 6, 128 | code & 63);
+      } else if (code < 65536) {
+        out.push(224 | code >> 12, 128 | code >> 6 & 63, 128 | code & 63);
+      } else {
+        out.push(
+          240 | code >> 18,
+          128 | code >> 12 & 63,
+          128 | code >> 6 & 63,
+          128 | code & 63
+        );
+      }
+    }
+    const result = new Uint8Array(out.length);
+    for (let index = 0; index < out.length; index++) result[index] = out[index];
+    return result;
+  }
+  var BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  function base64Encode(input) {
+    let text = "";
+    let index = 0;
+    while (index + 2 < input.length) {
+      const chunk = input[index] << 16 | input[index + 1] << 8 | input[index + 2];
+      text += BASE64_ALPHABET[chunk >> 18 & 63];
+      text += BASE64_ALPHABET[chunk >> 12 & 63];
+      text += BASE64_ALPHABET[chunk >> 6 & 63];
+      text += BASE64_ALPHABET[chunk & 63];
+      index += 3;
+    }
+    const rest = input.length - index;
+    if (rest === 1) {
+      const chunk = input[index] << 16;
+      text += BASE64_ALPHABET[chunk >> 18 & 63];
+      text += BASE64_ALPHABET[chunk >> 12 & 63];
+      text += "==";
+    } else if (rest === 2) {
+      const chunk = input[index] << 16 | input[index + 1] << 8;
+      text += BASE64_ALPHABET[chunk >> 18 & 63];
+      text += BASE64_ALPHABET[chunk >> 12 & 63];
+      text += BASE64_ALPHABET[chunk >> 6 & 63];
+      text += "=";
+    }
+    return text;
+  }
+  function indexOfBytes(haystack, needle, from = 0) {
+    if (!needle.length) return from;
+    const limit = haystack.length - needle.length;
+    for (let start = from; start <= limit; start++) {
+      let matched = true;
+      for (let offset = 0; offset < needle.length; offset++) {
+        if (haystack[start + offset] !== needle[offset]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return start;
+    }
+    return -1;
+  }
+  function errorText(error) {
+    if (error instanceof Error) return error.message;
+    return String(error ?? "\u672A\u77E5\u9519\u8BEF");
+  }
+  var SocketReader = class {
+    constructor(socket) {
+      this.socket = socket;
+      this.buffer = new Uint8Array(0);
+      this.ended = false;
+      this.failure = null;
+      this.listeners = [];
+      this.attach("data", (chunk) => {
+        const bytes2 = toBytes(chunk);
+        if (!bytes2.length) return;
+        this.buffer = concatBytes([this.buffer, bytes2]);
+      });
+      this.attach("end", () => {
+        this.ended = true;
+      });
+      this.attach("close", () => {
+        this.ended = true;
+      });
+      this.attach("error", (error) => {
+        this.failure = new Error(errorText(error));
+      });
+    }
+    attach(event, handler) {
+      this.listeners.push([event, handler]);
+      this.socket.on(event, handler);
+    }
+    /** 解除监听，交给后续的 TLS 升级使用。 */
+    detach() {
+      for (const [event, handler] of this.listeners) {
+        const remove = this.socket.removeListener || this.socket.off;
+        if (typeof remove === "function") remove.call(this.socket, event, handler);
+      }
+      this.listeners.length = 0;
+      const rest = this.buffer;
+      this.buffer = new Uint8Array(0);
+      return rest;
+    }
+    async pump(check, timeoutMs, label) {
+      const started = Date.now();
+      while (!check()) {
+        if (this.failure) throw this.failure;
+        if (this.ended) throw new Error(`${label}\uFF1A\u8FDE\u63A5\u5728\u6536\u5230\u5B8C\u6574\u54CD\u5E94\u524D\u5173\u95ED`);
+        if (Date.now() - started > timeoutMs) {
+          const received = this.buffer.length;
+          const preview = received ? decodeLatin1(this.buffer.subarray(0, Math.min(160, received))).replace(/[^\x20-\x7e]+/g, ".") : "";
+          throw new Error(
+            `${label}\uFF1A\u7B49\u5F85\u54CD\u5E94\u8D85\u65F6\uFF08\u5DF2\u6536\u5230 ${received} \u5B57\u8282${preview ? `\uFF0C\u5F00\u5934\uFF1A${preview}` : ""}\uFF09`
+          );
+        }
+        await sleep(10);
+      }
+    }
+    async readUntil(needle, timeoutMs, label) {
+      const marker = encodeUtf8(needle);
+      await this.pump(() => indexOfBytes(this.buffer, marker) >= 0, timeoutMs, label);
+      const index = indexOfBytes(this.buffer, marker);
+      const result = copyBytes(this.buffer.subarray(0, index));
+      this.buffer = copyBytes(this.buffer.subarray(index + marker.length));
+      return result;
+    }
+    async readExact(count, timeoutMs, label) {
+      await this.pump(() => this.buffer.length >= count, timeoutMs, label);
+      const result = copyBytes(this.buffer.subarray(0, count));
+      this.buffer = copyBytes(this.buffer.subarray(count));
+      return result;
+    }
+    async readToEnd(timeoutMs, label) {
+      await this.pump(() => this.ended, timeoutMs, label);
+      const result = this.buffer;
+      this.buffer = new Uint8Array(0);
+      return result;
+    }
+  };
+  async function connectTcp(host, port, timeoutMs) {
+    const socket = await new Promise((resolve, reject) => {
+      let settled = false;
+      let handle;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) {
+          try {
+            handle?.destroy();
+          } catch {
+          }
+          reject(error);
+          return;
+        }
+        resolve(handle);
+      };
+      const timer = setTimeout(() => {
+        finish(new Error(`\u8FDE\u63A5 ${host}:${port} \u8D85\u65F6`));
+      }, timeoutMs);
+      try {
+        handle = net.connect({ host, port });
+      } catch (error) {
+        finish(new Error(`\u8FDE\u63A5 ${host}:${port} \u5931\u8D25\uFF1A${errorText(error)}`));
+        return;
+      }
+      handle.once("connect", () => finish());
+      handle.once("error", (error) => finish(new Error(errorText(error))));
+    });
+    const reader = new SocketReader(socket);
+    return { socket, reader };
+  }
+  async function upgradeTls(socket, servername, timeoutMs) {
+    let secure = null;
+    let reader = null;
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        finish(new Error(`\u4E0E ${servername} \u5EFA\u7ACB TLS \u8FDE\u63A5\u8D85\u65F6`));
+      }, timeoutMs);
+      try {
+        secure = tls.connect({ socket, servername }, () => finish());
+      } catch (error) {
+        finish(new Error(`TLS \u63E1\u624B\u5931\u8D25\uFF1A${errorText(error)}`));
+        return;
+      }
+      reader = new SocketReader(secure);
+      secure.once("error", (error) => finish(new Error(`TLS \u63E1\u624B\u5931\u8D25\uFF1A${errorText(error)}`)));
+    });
+    return { socket: secure, reader };
+  }
+  async function socks5Handshake(socket, reader, endpoint, host, port, timeoutMs) {
+    const needAuth = Boolean(endpoint.username || endpoint.password);
+    socket.write(needAuth ? bytes(5, 2, 0, 2) : bytes(5, 1, 0));
+    const greeting = await reader.readExact(2, timeoutMs, "SOCKS5 \u63E1\u624B");
+    if (greeting[0] !== 5) throw new Error("\u4EE3\u7406\u8FD4\u56DE\u4E86\u975E SOCKS5 \u54CD\u5E94");
+    if (greeting[1] === 255) throw new Error("\u4EE3\u7406\u62D2\u7EDD\u6240\u6709 SOCKS5 \u8BA4\u8BC1\u65B9\u5F0F");
+    if (greeting[1] === 2) {
+      const user = encodeUtf8(endpoint.username);
+      const pass = encodeUtf8(endpoint.password);
+      if (user.length > 255 || pass.length > 255) throw new Error("SOCKS5 \u7528\u6237\u540D\u6216\u5BC6\u7801\u8FC7\u957F");
+      const auth = new Uint8Array(3 + user.length + pass.length);
+      auth[0] = 1;
+      auth[1] = user.length;
+      auth.set(user, 2);
+      auth[2 + user.length] = pass.length;
+      auth.set(pass, 3 + user.length);
+      socket.write(auth);
+      const reply = await reader.readExact(2, timeoutMs, "SOCKS5 \u8BA4\u8BC1");
+      if (reply[1] !== 0) throw new Error("SOCKS5 \u4EE3\u7406\u8BA4\u8BC1\u5931\u8D25");
+    } else if (greeting[1] !== 0) {
+      throw new Error(`\u4EE3\u7406\u8981\u6C42\u4E0D\u652F\u6301\u7684 SOCKS5 \u8BA4\u8BC1\u65B9\u5F0F\uFF08${greeting[1]}\uFF09`);
+    }
+    const hostBytes = encodeUtf8(host);
+    if (hostBytes.length > 255) throw new Error("\u76EE\u6807\u57DF\u540D\u8FC7\u957F\uFF0C\u65E0\u6CD5\u901A\u8FC7 SOCKS5 \u4EE3\u7406\u8BBF\u95EE");
+    const request = new Uint8Array(7 + hostBytes.length);
+    request[0] = 5;
+    request[1] = 1;
+    request[2] = 0;
+    request[3] = 3;
+    request[4] = hostBytes.length;
+    request.set(hostBytes, 5);
+    request[5 + hostBytes.length] = port >> 8 & 255;
+    request[6 + hostBytes.length] = port & 255;
+    socket.write(request);
+    const head = await reader.readExact(4, timeoutMs, "SOCKS5 \u8FDE\u63A5");
+    if (head[0] !== 5) throw new Error("\u4EE3\u7406\u8FD4\u56DE\u4E86\u65E0\u6548\u7684 SOCKS5 \u54CD\u5E94");
+    if (head[1] !== 0) throw new Error(SOCKS5_ERRORS[head[1]] || `SOCKS5 \u8FDE\u63A5\u5931\u8D25\uFF08\u4EE3\u7801 ${head[1]}\uFF09`);
+    if (head[3] === 1) {
+      await reader.readExact(6, timeoutMs, "SOCKS5 \u54CD\u5E94");
+    } else if (head[3] === 4) {
+      await reader.readExact(18, timeoutMs, "SOCKS5 \u54CD\u5E94");
+    } else if (head[3] === 3) {
+      const length = await reader.readExact(1, timeoutMs, "SOCKS5 \u54CD\u5E94");
+      await reader.readExact(length[0] + 2, timeoutMs, "SOCKS5 \u54CD\u5E94");
+    } else {
+      throw new Error("\u4EE3\u7406\u8FD4\u56DE\u4E86\u4E0D\u652F\u6301\u7684 SOCKS5 \u5730\u5740\u7C7B\u578B");
+    }
+  }
+  async function httpConnect(socket, reader, endpoint, host, port, timeoutMs) {
+    const target = `${host}:${port}`;
+    const lines = [`CONNECT ${target} HTTP/1.1`, `Host: ${target}`, "Proxy-Connection: keep-alive"];
+    if (endpoint.username || endpoint.password) {
+      const token = base64Encode(encodeUtf8(`${endpoint.username}:${endpoint.password}`));
+      lines.push(`Proxy-Authorization: Basic ${token}`);
+    }
+    socket.write(encodeUtf8(lines.join("\r\n") + "\r\n\r\n"));
+    const head = await reader.readUntil("\r\n\r\n", timeoutMs, "HTTP \u4EE3\u7406 CONNECT");
+    const statusLine = decodeLatin1(head).split("\r\n")[0] || "";
+    const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(statusLine);
+    if (!match) throw new Error("HTTP \u4EE3\u7406\u8FD4\u56DE\u4E86\u65E0\u6CD5\u89E3\u6790\u7684\u54CD\u5E94");
+    const status = Number(match[1]);
+    if (status !== 200) throw new Error(`HTTP \u4EE3\u7406\u62D2\u7EDD\u5EFA\u7ACB\u96A7\u9053\uFF08HTTP ${status}\uFF09`);
+  }
+  async function connectThroughProxy(endpoint, host, port, timeoutMs) {
+    let opened = await connectTcp(endpoint.host, endpoint.port, timeoutMs);
+    if (endpoint.kind === "https") {
+      opened.reader.detach();
+      opened = await upgradeTls(opened.socket, endpoint.host, timeoutMs);
+    }
+    if (endpoint.kind === "socks5") {
+      await socks5Handshake(opened.socket, opened.reader, endpoint, host, port, timeoutMs);
+    } else {
+      await httpConnect(opened.socket, opened.reader, endpoint, host, port, timeoutMs);
+    }
+    const leftover = opened.reader.detach();
+    if (leftover.length) {
+      throw new Error("\u4EE3\u7406\u5728\u96A7\u9053\u5EFA\u7ACB\u540E\u8FD4\u56DE\u4E86\u591A\u4F59\u6570\u636E");
+    }
+    return opened;
+  }
+  function normalizeHeaders(input) {
+    const headers = {};
+    if (!input) return headers;
+    if (typeof input.forEach === "function" && typeof input.get === "function") {
+      input.forEach((value, key) => {
+        headers[key.toLowerCase()] = String(value);
+      });
+      return headers;
+    }
+    if (Array.isArray(input)) {
+      for (const entry of input) {
+        if (Array.isArray(entry) && entry.length >= 2) {
+          headers[String(entry[0]).toLowerCase()] = String(entry[1]);
+        }
+      }
+      return headers;
+    }
+    for (const [key, value] of Object.entries(input)) {
+      if (value === void 0 || value === null) continue;
+      headers[key.toLowerCase()] = String(value);
+    }
+    return headers;
+  }
+  async function readChunked(reader, timeoutMs) {
+    const parts = [];
+    for (; ; ) {
+      const line = decodeLatin1(await reader.readUntil("\r\n", timeoutMs, "\u8BFB\u53D6 chunk \u957F\u5EA6"));
+      const size = parseInt(line.split(";")[0].trim(), 16);
+      if (!Number.isFinite(size) || size < 0) throw new Error("\u54CD\u5E94\u4F7F\u7528\u4E86\u65E0\u6CD5\u89E3\u6790\u7684 chunked \u7F16\u7801");
+      if (size === 0) {
+        for (; ; ) {
+          const trailer = decodeLatin1(await reader.readUntil("\r\n", timeoutMs, "\u8BFB\u53D6\u54CD\u5E94\u5C3E\u90E8"));
+          if (!trailer) break;
+        }
+        break;
+      }
+      parts.push(await reader.readExact(size, timeoutMs, "\u8BFB\u53D6 chunk \u6570\u636E"));
+      await reader.readExact(2, timeoutMs, "\u8BFB\u53D6 chunk \u7ED3\u675F\u7B26");
+    }
+    return concatBytes(parts);
+  }
+  function createProxyFetcher(options) {
+    const timeoutMs = Math.max(1e3, Number(options.timeoutMs) || 3e4);
+    return async (input, init = {}) => {
+      const url = new URL(String(input));
+      const secure = url.protocol === "https:";
+      const host = url.hostname;
+      const port = url.port ? Number(url.port) : secure ? 443 : 80;
+      const method = String(init.method || "GET").toUpperCase();
+      const path2 = `${url.pathname || "/"}${url.search || ""}`;
+      const bodyText = typeof init.body === "string" ? init.body : "";
+      const requestHeaders = normalizeHeaders(init.headers);
+      const target = options.proxy ? describeProxy(options.proxy) : "\u76F4\u8FDE";
+      let opened;
+      try {
+        opened = options.proxy ? await connectThroughProxy(options.proxy, host, port, timeoutMs) : await connectTcp(host, port, timeoutMs);
+        if (secure) {
+          opened.reader.detach();
+          opened = await upgradeTls(opened.socket, host, timeoutMs);
+        }
+      } catch (error) {
+        throw new Error(`\u901A\u8FC7 ${target} \u8BBF\u95EE ${host} \u5931\u8D25\uFF1A${errorText(error)}`);
+      }
+      const socket = opened.socket;
+      const reader = opened.reader;
+      try {
+        const lines = [
+          `${method} ${path2} HTTP/1.1`,
+          `Host: ${url.host}`,
+          "Accept-Encoding: identity",
+          "Connection: close"
+        ];
+        const lower = new Set(Object.keys(requestHeaders));
+        for (const [key, value] of Object.entries(requestHeaders)) {
+          if (key === "host" || key === "connection" || key === "accept-encoding") continue;
+          lines.push(`${key.replace(/(^|-)([a-z])/g, (_m, p, c) => p + c.toUpperCase())}: ${value}`);
+        }
+        if (bodyText && !lower.has("content-length")) {
+          lines.push(`Content-Length: ${encodeUtf8(bodyText).length}`);
+        }
+        const payload = encodeUtf8(lines.join("\r\n") + "\r\n\r\n" + bodyText);
+        socket.write(payload);
+        const headText = decodeLatin1(await reader.readUntil("\r\n\r\n", timeoutMs, "\u8BFB\u53D6\u54CD\u5E94\u5934"));
+        const headLines = headText.split("\r\n");
+        const statusMatch = /^HTTP\/\d(?:\.\d)?\s+(\d{3})\s*(.*)$/.exec(headLines[0] || "");
+        if (!statusMatch) throw new Error("\u670D\u52A1\u7AEF\u8FD4\u56DE\u4E86\u65E0\u6CD5\u89E3\u6790\u7684 HTTP \u54CD\u5E94");
+        const status = Number(statusMatch[1]);
+        const statusText = statusMatch[2] || "";
+        const responseHeaders = {};
+        for (const line of headLines.slice(1)) {
+          if (!line) continue;
+          const colon = line.indexOf(":");
+          if (colon <= 0) continue;
+          const key = line.slice(0, colon).trim().toLowerCase();
+          const value = line.slice(colon + 1).trim();
+          responseHeaders[key] = responseHeaders[key] ? `${responseHeaders[key]}, ${value}` : value;
+        }
+        if (status >= 300 && status < 400) {
+          throw new Error(`\u670D\u52A1\u7AEF\u8FD4\u56DE\u91CD\u5B9A\u5411\uFF08HTTP ${status}\uFF09\uFF0C\u5DF2\u62D2\u7EDD\u8DDF\u968F`);
+        }
+        const transferEncoding = String(responseHeaders["transfer-encoding"] || "").toLowerCase();
+        const contentLength = Number(responseHeaders["content-length"]);
+        let bodyBytes;
+        if (transferEncoding.includes("chunked")) {
+          bodyBytes = await readChunked(reader, timeoutMs);
+        } else if (Number.isFinite(contentLength) && contentLength >= 0) {
+          bodyBytes = await reader.readExact(contentLength, timeoutMs, "\u8BFB\u53D6\u54CD\u5E94\u4F53");
+        } else {
+          bodyBytes = await reader.readToEnd(timeoutMs, "\u8BFB\u53D6\u54CD\u5E94\u4F53");
+        }
+        try {
+          socket.destroy();
+        } catch {
+        }
+        return new Response(decodeUtf8(bodyBytes), {
+          status,
+          statusText,
+          headers: responseHeaders
+        });
+      } catch (error) {
+        try {
+          socket.destroy();
+        } catch {
+        }
+        throw new Error(`\u901A\u8FC7 ${target} \u8BF7\u6C42 ${url.host} \u5931\u8D25\uFF1A${errorText(error)}`);
+      }
+    };
+  }
 
   // src/types.ts
   var INTERVAL_VALUES = [1, 5, 10, 15, 30, 60];
@@ -482,8 +1061,8 @@
   function nowIso() {
     return (/* @__PURE__ */ new Date()).toISOString();
   }
-  function makeId(bytes = 12) {
-    return import_node_crypto.default.randomBytes(bytes).toString("hex");
+  function makeId(bytes2 = 12) {
+    return import_node_crypto.default.randomBytes(bytes2).toString("hex");
   }
   function stableId(value) {
     return import_node_crypto.default.createHash("sha256").update(value).digest("hex").slice(0, 24);
@@ -523,6 +1102,23 @@
   }
   function normalizeCompareMode(value, fallback = "local") {
     return value === "local" || value === "cloudflare" ? value : fallback;
+  }
+  function normalizeProxyMode(value, fallback = "system") {
+    return value === "system" || value === "direct" || value === "custom" ? value : fallback;
+  }
+  function resolveProxy(settings) {
+    if (settings.proxyMode !== "custom") return null;
+    return parseProxyUrl(settings.proxyUrl);
+  }
+  function proxySummary(settings) {
+    if (settings.proxyMode === "system") return "\u8DDF\u968F Komari \u73AF\u5883";
+    if (settings.proxyMode === "direct") return "\u76F4\u8FDE";
+    try {
+      const endpoint = parseProxyUrl(settings.proxyUrl);
+      return endpoint ? describeProxy(endpoint) : "\u672A\u586B\u5199\u4EE3\u7406\u5730\u5740";
+    } catch {
+      return "\u4EE3\u7406\u5730\u5740\u65E0\u6548";
+    }
   }
   function normalizeSecret(value, label, required) {
     const secret = typeof value === "string" ? value.trim() : "";
@@ -581,6 +1177,21 @@
       raw.reconcileHours,
       previous?.reconcileHours ?? RECONCILE_DEFAULT_HOURS
     );
+    const proxyMode = normalizeProxyMode(raw.proxyMode, previous?.proxyMode || "system");
+    let proxyUrl = "";
+    if (proxyMode === "custom") {
+      const input2 = typeof raw.proxyUrl === "string" ? raw.proxyUrl.trim() : "";
+      const restored = restoreMaskedProxyUrl(input2, previous?.proxyUrl || "");
+      try {
+        if (!parseProxyUrl(restored)) {
+          throw new PluginError("\u9009\u62E9\u81EA\u5B9A\u4E49\u4EE3\u7406\u65F6\u5FC5\u987B\u586B\u5199\u4EE3\u7406\u5730\u5740\u3002");
+        }
+      } catch (error) {
+        if (error instanceof ProxyConfigError) throw new PluginError(error.message);
+        throw error;
+      }
+      proxyUrl = restored;
+    }
     return {
       version: 1,
       authMode,
@@ -592,6 +1203,8 @@
       compareMode,
       intervalMinutes,
       reconcileHours,
+      proxyMode,
+      proxyUrl,
       updatedAt: nowIso()
     };
   }
@@ -622,6 +1235,9 @@
       compareMode: settings.compareMode,
       intervalMinutes: settings.intervalMinutes,
       reconcileHours: settings.reconcileHours,
+      proxyMode: settings.proxyMode,
+      proxyUrl: maskProxyUrl(settings.proxyUrl),
+      proxySummary: proxySummary(settings),
       updatedAt: settings.updatedAt
     };
   }
@@ -990,6 +1606,15 @@
     };
   }
 
+  // src/fetcher.ts
+  var REQUEST_TIMEOUT_MS = 3e4;
+  function createFetcher(settings) {
+    if (settings.proxyMode === "system") return fetch;
+    const proxy = resolveProxy(settings);
+    const fetcher = createProxyFetcher({ proxy, timeoutMs: REQUEST_TIMEOUT_MS });
+    return fetcher;
+  }
+
   // src/ddns.ts
   var SYNC_CHUNK_SIZE = 10;
   function hasCredentials(settings) {
@@ -1033,7 +1658,7 @@
   }
   function validateAddress(ipValue, type) {
     const ip = String(ipValue || "").trim();
-    const family = net.isIP(ip);
+    const family = net2.isIP(ip);
     if (family !== (type === "A" ? 4 : 6)) {
       throw new PluginError(
         `\u8282\u70B9\u5C1A\u672A\u4E0A\u62A5\u6709\u6548\u7684 ${type === "A" ? "IPv4" : "IPv6"} \u5730\u5740\u3002`,
@@ -1164,7 +1789,7 @@
       const settings = this.deps.storage.loadSettings();
       this.changes = [];
       this.failures = [];
-      const client = this.deps.createClient ? this.deps.createClient(settings) : createCloudflareClient(settings);
+      const client = this.deps.createClient ? this.deps.createClient(settings) : createCloudflareClient(settings, createFetcher(settings));
       let rateLimited = false;
       try {
         const nodes = await this.deps.getNodes(
@@ -1606,7 +2231,7 @@
         statuses: snapshot.statuses,
         sync: snapshot.job,
         csrf: csrf2,
-        version: "0.0.5"
+        version: "0.0.6"
       });
     });
     server2.route("GET", "/ddns-plus/nodes", async (req, res) => {
@@ -1623,8 +2248,16 @@
       try {
         requireCsrf(req, csrf2);
         const saved = storage2.loadSettings();
-        const auth = resolveCredentials(bodyOf(req), saved);
-        const result = await createCloudflareClient(auth).test();
+        const body = bodyOf(req);
+        const auth = resolveCredentials(body, saved);
+        const overrides = {};
+        if (body && typeof body === "object") {
+          const raw = body;
+          if (raw.proxyMode !== void 0) overrides.proxyMode = raw.proxyMode;
+          if (raw.proxyUrl !== void 0) overrides.proxyUrl = raw.proxyUrl;
+        }
+        const candidate = normalizeSettings({ ...saved, ...overrides }, saved);
+        const result = await createCloudflareClient(auth, createFetcher(candidate)).test();
         setNoStore(res);
         (0, import_plugin_sdk.jsonResponse)(res, result);
       } catch (error) {
@@ -1939,6 +2572,8 @@
     compareMode: "local",
     intervalMinutes: 1,
     reconcileHours: RECONCILE_DEFAULT_HOURS,
+    proxyMode: "system",
+    proxyUrl: "",
     updatedAt: ""
   };
   var LOG_FLUSH_DELAY_MS = 100;
@@ -2006,13 +2641,7 @@
       const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
       const serialized = JSON.stringify(value, null, 2);
       const mode = privateFile ? 384 : 420;
-      const handle = fs.openSync(temp, "w", mode);
-      try {
-        fs.writeFileSync(handle, serialized, { encoding: "utf8" });
-        fs.fsyncSync(handle);
-      } finally {
-        fs.closeSync(handle);
-      }
+      fs.writeFileSync(temp, serialized, { encoding: "utf8", mode });
       fs.renameSync(temp, target);
       if (privateFile) {
         try {

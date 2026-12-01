@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.6
+
+- Add an access mode setting for reaching Cloudflare: system (follow the Komari process HTTP_PROXY/HTTPS_PROXY environment variables, the default and the previous behavior), direct (connect from the plugin and ignore the environment variables), and custom (use the proxy URL from the settings).
+- Use a bundled net + tls client in direct and custom mode because the Komari MoeJS fetch has no per-request proxy option; support http://, https://, socks5://, and socks5h:// proxies with username and password authentication (HTTP Basic, SOCKS5 username/password sub-negotiation).
+- Mask the proxy password as *** when it is echoed back to the panel, and reuse the stored password when the masked value is saved unchanged.
+- Make the test connection button use the proxy settings currently in the form, including unsaved edits.
+- Fix sync failures through an unstable host proxy that surfaced as fetch failed: context deadline exceeded, because the plugin fetch followed the host HTTP_PROXY.
+
 ## 0.0.5
 
 - Add a configurable periodic reconcile (default 1 hour, in hours, 0 disables) so records deleted or edited outside the panel are repaired even when the node IP never changes; each record reconciles on its own jittered window.

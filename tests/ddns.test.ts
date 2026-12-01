@@ -34,6 +34,8 @@ function settings(authMode: "token" | "key" = "token"): Settings {
     compareMode: "local",
     intervalMinutes: 1,
     reconcileHours: 1,
+    proxyMode: "system",
+    proxyUrl: "",
     updatedAt: "",
   };
 }

@@ -22,6 +22,8 @@ const DEFAULT_SETTINGS: Settings = {
   compareMode: "local",
   intervalMinutes: 1,
   reconcileHours: RECONCILE_DEFAULT_HOURS,
+  proxyMode: "system",
+  proxyUrl: "",
   updatedAt: "",
 };
 
@@ -99,13 +101,10 @@ export class Storage {
     const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
     const serialized = JSON.stringify(value, null, 2);
     const mode = privateFile ? 0o600 : 0o644;
-    const handle = fs.openSync(temp, "w", mode);
-    try {
-      fs.writeFileSync(handle, serialized, { encoding: "utf8" });
-      fs.fsyncSync(handle);
-    } finally {
-      fs.closeSync(handle);
-    }
+    // Komari 的 moejs 运行时里 fs.writeFileSync 只接受路径，不接受 fd。
+    // 用 fd 写入会被当成相对路径写到插件目录下的数字文件，
+    // 真正的临时文件保持 0 字节，rename 后会把目标文件覆盖成空文件。
+    fs.writeFileSync(temp, serialized, { encoding: "utf8", mode });
     fs.renameSync(temp, target);
     if (privateFile) {
       try {

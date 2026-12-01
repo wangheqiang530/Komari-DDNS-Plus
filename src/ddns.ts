@@ -1,5 +1,6 @@
 import * as net from "node:net";
 import { CloudflareClient, CloudflareError, createCloudflareClient } from "./cloudflare";
+import { createFetcher } from "./fetcher";
 import { Storage } from "./storage";
 import {
   CloudflareRecord,
@@ -239,7 +240,7 @@ export class SyncEngine {
     this.failures = [];
     const client = this.deps.createClient
       ? this.deps.createClient(settings)
-      : createCloudflareClient(settings);
+      : createCloudflareClient(settings, createFetcher(settings));
     let rateLimited = false;
 
     try {

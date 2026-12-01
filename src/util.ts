@@ -1,5 +1,13 @@
 import crypto from "node:crypto";
 import {
+  describeProxy,
+  maskProxyUrl,
+  parseProxyUrl,
+  ProxyConfigError,
+  ProxyEndpoint,
+  restoreMaskedProxyUrl,
+} from "./proxy";
+import {
   AuthCredentials,
   AuthMode,
   CompareMode,
@@ -8,6 +16,7 @@ import {
   MAX_DOMAINS_PER_BATCH,
   MAX_NODES_PER_BATCH,
   MAX_RECORDS,
+  ProxyMode,
   PublicSettings,
   RECONCILE_DEFAULT_HOURS,
   RECONCILE_MAX_HOURS,
@@ -96,6 +105,27 @@ export function normalizeCompareMode(
   return value === "local" || value === "cloudflare" ? value : fallback;
 }
 
+export function normalizeProxyMode(value: unknown, fallback: ProxyMode = "system"): ProxyMode {
+  return value === "system" || value === "direct" || value === "custom" ? value : fallback;
+}
+
+/** 把插件设置里的代理配置解析成可用的端点；system 模式返回 null 交给宿主 fetch。 */
+export function resolveProxy(settings: Settings): ProxyEndpoint | null {
+  if (settings.proxyMode !== "custom") return null;
+  return parseProxyUrl(settings.proxyUrl);
+}
+
+export function proxySummary(settings: Pick<Settings, "proxyMode" | "proxyUrl">): string {
+  if (settings.proxyMode === "system") return "跟随 Komari 环境";
+  if (settings.proxyMode === "direct") return "直连";
+  try {
+    const endpoint = parseProxyUrl(settings.proxyUrl);
+    return endpoint ? describeProxy(endpoint) : "未填写代理地址";
+  } catch {
+    return "代理地址无效";
+  }
+}
+
 export function normalizeSecret(value: unknown, label: string, required: boolean): string {
   const secret = typeof value === "string" ? value.trim() : "";
   if (!secret) {
@@ -175,6 +205,22 @@ export function normalizeSettings(input: unknown, previous?: Settings): Settings
     previous?.reconcileHours ?? RECONCILE_DEFAULT_HOURS,
   );
 
+  const proxyMode = normalizeProxyMode(raw.proxyMode, previous?.proxyMode || "system");
+  let proxyUrl = "";
+  if (proxyMode === "custom") {
+    const input = typeof raw.proxyUrl === "string" ? raw.proxyUrl.trim() : "";
+    const restored = restoreMaskedProxyUrl(input, previous?.proxyUrl || "");
+    try {
+      if (!parseProxyUrl(restored)) {
+        throw new PluginError("选择自定义代理时必须填写代理地址。");
+      }
+    } catch (error) {
+      if (error instanceof ProxyConfigError) throw new PluginError(error.message);
+      throw error;
+    }
+    proxyUrl = restored;
+  }
+
   return {
     version: 1,
     authMode,
@@ -186,6 +232,8 @@ export function normalizeSettings(input: unknown, previous?: Settings): Settings
     compareMode,
     intervalMinutes,
     reconcileHours,
+    proxyMode,
+    proxyUrl,
     updatedAt: nowIso(),
   };
 }
@@ -227,6 +275,9 @@ export function publicSettings(settings: Settings): PublicSettings {
     compareMode: settings.compareMode,
     intervalMinutes: settings.intervalMinutes,
     reconcileHours: settings.reconcileHours,
+    proxyMode: settings.proxyMode,
+    proxyUrl: maskProxyUrl(settings.proxyUrl),
+    proxySummary: proxySummary(settings),
     updatedAt: settings.updatedAt,
   };
 }

@@ -273,6 +273,34 @@
                 </div>
               </div>
 
+              <div class="divider"></div>
+
+              <div class="section-heading compact-heading">
+                <div>
+                  <h2>网络代理</h2>
+                </div>
+              </div>
+              <div class="field">
+                <label for="proxy-mode">访问 Cloudflare 的方式</label>
+                <select id="proxy-mode">
+                  <option value="system">跟随 Komari 环境变量（默认）</option>
+                  <option value="direct">插件内直连，忽略环境变量</option>
+                  <option value="custom">使用自定义代理</option>
+                </select>
+                <small id="proxy-help">跟随环境变量时插件复用 Komari 进程的 HTTP_PROXY / HTTPS_PROXY；直连与自定义代理由插件自己建立连接。</small>
+              </div>
+              <div class="field" id="group-proxy-url" hidden>
+                <label for="proxy-url">代理地址</label>
+                <input
+                  id="proxy-url"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="socks5h://100.64.0.11:11080"
+                />
+                <small id="proxy-url-help">支持 http://、https://、socks5:// 与 socks5h://；需要认证时写成 socks5h://user:pass@host:port。</small>
+              </div>
+
               <div class="inline-actions">
                 <button id="btn-test" class="button secondary" type="button">
                   <span data-icon="plug"></span>

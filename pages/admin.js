@@ -721,6 +721,9 @@
     byId("reconcile-hours").value = String(
       typeof settings.reconcileHours === "number" ? settings.reconcileHours : 1
     );
+    byId("proxy-mode").value = settings.proxyMode || "system";
+    byId("proxy-url").value = settings.proxyUrl || "";
+    updateProxyModeUi();
     updateCompareModeHelp();
     byId("token").value = "";
     byId("api-key").value = "";
@@ -737,6 +740,19 @@
       button.classList.toggle("active", button.getAttribute("data-mode") === state.mode);
     });
     updatePreview();
+  }
+
+  function updateProxyModeUi() {
+    var mode = byId("proxy-mode").value;
+    byId("group-proxy-url").hidden = mode !== "custom";
+    var help = byId("proxy-help");
+    if (mode === "direct") {
+      help.textContent = "插件自己解析域名并直连 Cloudflare，完全忽略 Komari 进程的代理环境变量。";
+    } else if (mode === "custom") {
+      help.textContent = "插件通过下面填写的代理访问 Cloudflare；代理不可用时同步会直接失败，不会自动回退。";
+    } else {
+      help.textContent = "跟随环境变量时插件复用 Komari 进程的 HTTP_PROXY / HTTPS_PROXY；直连与自定义代理由插件自己建立连接。";
+    }
   }
 
   function updateCompareModeHelp() {
@@ -953,6 +969,8 @@
       notify: byId("notify").checked,
       compareMode: byId("compare-mode").value,
       reconcileHours: byId("reconcile-hours").value.trim(),
+      proxyMode: byId("proxy-mode").value,
+      proxyUrl: byId("proxy-url").value.trim(),
     };
     api("/settings", { method: "POST", body: JSON.stringify(payload) })
       .then(function (data) {
@@ -979,6 +997,8 @@
         email: byId("email").value,
         token: byId("token").value,
         apiKey: byId("api-key").value,
+        proxyMode: byId("proxy-mode").value,
+        proxyUrl: byId("proxy-url").value.trim(),
       }),
     })
       .then(function (data) {
@@ -1123,6 +1143,7 @@
       updateProxyIcon();
     });
     byId("compare-mode").addEventListener("change", updateCompareModeHelp);
+    byId("proxy-mode").addEventListener("change", updateProxyModeUi);
     byId("filter-search").addEventListener("input", renderGroups);
     byId("filter-status").addEventListener("change", renderGroups);
     byId("btn-clear-filters").addEventListener("click", function () {
